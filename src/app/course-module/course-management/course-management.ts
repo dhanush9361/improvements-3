@@ -4,7 +4,7 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { map } from 'rxjs/operators';
- 
+
 import { CreateCourseModal } from '../pop-modals/create-course-modal/create-course-modal';
 import { OrganizeSections } from '../organize-sections/organize-sections';
 import {
@@ -21,12 +21,28 @@ import {
 import { CourseManagementService } from '../../services/course-management.service';
 import { CourseCheckoutService } from '../../services/course-checkout.service';
 import { PurchaseHistoryService, invoiceDownloadError } from '../../services/purchase-history.service';
- 
+
 import { AuthService, FEATURE } from '../../services/auth';
 import { environment } from '../../../environments/environment';
- 
+
 type DropdownName = 'filter';
- 
+
+/** Filters opened from the learner dashboard summary cards (?status=...). */
+type DashboardFilter = 'enrolled' | 'completed' | 'inProgress' | 'notStarted';
+
+/** NEW: learner-only filter (replaces Draft / Published / Archived, which a learner cannot use). */
+type LearnerFilter = 'ALL' | 'IN_PROGRESS' | 'COMPLETED' | 'NOT_STARTED';
+
+/** NEW: learner-only tabs: courses already enrolled in vs new courses to enroll in. */
+type LearnerTab = 'my' | 'explore';
+
+const DASHBOARD_FILTER_LABELS: Record<DashboardFilter, string> = {
+  enrolled: 'My Enrolled Courses',
+  completed: 'Completed Courses',
+  inProgress: 'In Progress Courses',
+  notStarted: 'Not Started Courses',
+};
+
 @Component({
   selector: 'app-course-management',
   // CHANGED: added OrganizeSections
@@ -44,14 +60,24 @@ export class CourseManagement {
   // NEW: used to keep the Organize screen in sync with the URL (?organize=<courseId>)
   private readonly route = inject(ActivatedRoute);
   readonly ddUsed = signal(false);
- 
+
   // ---------- list state ----------
   readonly courses = signal<Course[]>([]);
   readonly loading = signal(false);
   readonly loadError = signal<string | null>(null);
   readonly search = signal('');
   readonly courseFilter = signal<CourseFilter>('ALL');
+  /** Admin / instructor filter options (unchanged). */
   readonly courseFilterOptions: CourseFilter[] = ['ALL', 'DRAFT', 'PUBLISHED', 'ARCHIVED',];
+  /** NEW: learner filter options (progress based). */
+  readonly learnerFilterOptions: LearnerFilter[] = ['ALL', 'IN_PROGRESS', 'COMPLETED', 'NOT_STARTED'];
+  readonly learnerFilter = signal<LearnerFilter>('ALL');
+  /** NEW: My Courses / Explore Courses tabs (learner only). */
+  readonly learnerTabs: { key: LearnerTab; label: string; hint: string }[] = [
+    { key: 'my', label: 'My Courses', hint: 'Courses you are already enrolled in' },
+    { key: 'explore', label: 'Explore Courses', hint: 'New courses you can enroll in' },
+  ];
+  readonly learnerTab = signal<LearnerTab>('my');
   readonly openDropdown = signal<DropdownName | null>(null);
   // NEW: which course card's 3-dot menu is open
   readonly openCardMenuId = signal<number | null>(null);
@@ -67,17 +93,54 @@ export class CourseManagement {
   readonly enrollingCourseId = signal<number | null>(null);
   /** NEW: id of the course whose "Unenroll" request is waiting for the server. */
   readonly unenrollingCourseId = signal<number | null>(null);
- 
+
+  // ---------- filter coming from the dashboard cards ----------
+  private readonly statusParam = toSignal(
+    this.route.queryParamMap.pipe(map(params => params.get('status'))),
+    { initialValue: null },
+  );
+
+  readonly dashboardFilter = computed<DashboardFilter | null>(() => {
+    const value = this.statusParam();
+    if (!value || !this.isLearner() || !Object.keys(DASHBOARD_FILTER_LABELS).includes(value)) return null;
+    return value as DashboardFilter;
+  });
+
+  readonly dashboardFilterLabel = computed(() => {
+    const filter = this.dashboardFilter();
+    return filter ? DASHBOARD_FILTER_LABELS[filter] : null;
+  });
+
+  /** NEW: a dashboard card filter always works on the learner's own (enrolled) courses. */
+  readonly effectiveTab = computed<LearnerTab>(() => (this.dashboardFilter() ? 'my' : this.learnerTab()));
+
+  /** NEW: options shown in the filter dropdown: learners get progress filters, everyone else the status filters. */
+  readonly filterOptions = computed<readonly string[]>(() =>
+    this.isLearner() ? this.learnerFilterOptions : this.courseFilterOptions,
+  );
+
+  /** NEW: the filter that is currently selected (learner or admin). */
+  readonly activeFilter = computed<string>(() => (this.isLearner() ? this.learnerFilter() : this.courseFilter()));
+
+  /** NEW: progress filters only make sense for courses the learner is enrolled in, so Explore has no filter. */
+  readonly showFilter = computed(() => !this.isLearner() || this.effectiveTab() === 'my');
+
   readonly filteredCourses = computed(() => {
     const term = this.search().trim().toLowerCase();
     const status = this.courseFilter();
+    const dashboardFilter = this.dashboardFilter();
+    const learner = this.isLearner();
+    const tab = this.effectiveTab();
+    const progressFilter = this.learnerFilter();
     return this.courses().filter(course => {
       const matchesSearch = !term || course.name.toLowerCase().includes(term);
-      const matchesFilter = status === 'ALL' || course.status === status;
-      return matchesSearch && matchesFilter;
+      const matchesFilter = learner
+        ? this.matchesLearnerFilter(course, tab, progressFilter)
+        : status === 'ALL' || course.status === status;
+      return matchesSearch && matchesFilter && this.matchesDashboardFilter(course, dashboardFilter);
     });
   });
- 
+
   // ---------- permissions (set per role in Role Management; the server enforces the same rules) ----------
   readonly isAdmin = computed(() => this.authService.user()?.role === 'ADMIN');
   readonly canCreate = computed(() => this.authService.can(FEATURE.COURSE_CREATE, 'create'));
@@ -101,7 +164,7 @@ export class CourseManagement {
       this.authService.can(FEATURE.COURSE_LIST, 'read') ||
       this.canManage(),
   );
- 
+
   // ---------- organize (sections) state ----------
   // CHANGED: replaces the old contentEditorOpen / editorCourse pair.
   readonly organizingCourse = signal<Course | null>(null);
@@ -111,7 +174,7 @@ export class CourseManagement {
     this.route.queryParamMap.pipe(map(params => Number(params.get('organize')) || null)),
     { initialValue: null },
   );
- 
+
   // ---------- create/edit/view modal state (rendered via <app-create-course-modal>) ----------
   readonly modalOpen = signal(false);
   readonly editingCourse = signal<Course | null>(null);
@@ -127,7 +190,7 @@ export class CourseManagement {
   readonly formError = signal<string | null>(null);
   private selectedThumbnailFile: File | null = null;
   private thumbnailPreviewUrl: string | null = null;
- 
+
   readonly form = this.fb.group({
     name: ['', [Validators.required, Validators.minLength(3), Validators.maxLength(100)]],
     description: ['', [Validators.maxLength(1000)]],
@@ -139,7 +202,7 @@ export class CourseManagement {
     paid: [false],
     price: [null as number | null],
   });
- 
+
   // ---------- confirmation dialog state (delete / discard-unsaved-changes) ----------
   readonly confirmOpen = signal(false);
   readonly confirmTitle = signal('');
@@ -147,7 +210,7 @@ export class CourseManagement {
   readonly deleteTarget = signal<Course | null>(null);
   /** NEW: course the learner is about to leave (confirmation dialog). */
   readonly unenrollTarget = signal<Course | null>(null);
- 
+
   constructor() {
     // NEW: coming back from the course Payment page after a successful payment.
     if (history.state?.enrolled === true) {
@@ -194,7 +257,7 @@ export class CourseManagement {
     });
     this.loadCourses();
   }
- 
+
   // ---------- list loading ----------
   loadCourses(): void {
     this.loadError.set(null);
@@ -222,32 +285,108 @@ export class CourseManagement {
       },
     });
   }
- 
+
   updateSearch(value: string): void {
     this.search.set(value);
   }
- 
+
   toggleDropdown(name: DropdownName): void {
     this.openDropdown.update(current => (current === name ? null : name));
   }
- 
+
   /** NEW: 3-dot button on a course card. */
   toggleCardMenu(courseId: number, event: Event): void {
     event.stopPropagation(); // otherwise the document click handler would close it immediately
     this.openCardMenuId.update(current => (current === courseId ? null : courseId));
   }
- 
-  selectCourseFilter(option: CourseFilter): void {
-    this.courseFilter.set(option);
+
+  /** CHANGED: works for both filter sets (learner progress filters / admin status filters). */
+  selectCourseFilter(option: string): void {
+    if (this.isLearner()) {
+      this.learnerFilter.set(option as LearnerFilter);
+    } else {
+      this.courseFilter.set(option as CourseFilter);
+    }
     this.openDropdown.set(null);
   }
- 
+
+  /** NEW: "IN_PROGRESS" -> "In Progress", "ALL" -> "All". */
+  filterLabel(option: string): string {
+    return option
+      .split('_')
+      .map(word => word.charAt(0) + word.slice(1).toLowerCase())
+      .join(' ');
+  }
+
+  /** NEW: My Courses / Explore Courses tab. The progress filter only belongs to My Courses, so it is reset. */
+  setLearnerTab(tab: LearnerTab): void {
+    this.learnerTab.set(tab);
+    this.learnerFilter.set('ALL');
+    this.openDropdown.set(null);
+  }
+
+  /** Removes the dashboard card filter and shows all courses again. */
+  clearDashboardFilter(): void {
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { status: null },
+      queryParamsHandling: 'merge',
+    });
+  }
+
+  private matchesDashboardFilter(course: Course, filter: DashboardFilter | null): boolean {
+    if (!filter) return true;
+    const progress: string = course.enrollmentStatus ?? 'NOT_STARTED';
+    if (filter === 'completed') return progress === 'COMPLETED';
+    if (!course.enrolled) return false;
+    if (filter === 'inProgress') return progress === 'IN_PROGRESS';
+    if (filter === 'notStarted') return progress === 'NOT_STARTED';
+    return true; // 'enrolled'
+  }
+
+  /** NEW: learner list = tab (enrolled or not) + progress filter (only on My Courses). */
+  private matchesLearnerFilter(course: Course, tab: LearnerTab, filter: LearnerFilter): boolean {
+    if (tab === 'explore') return !course.enrolled;
+    if (!course.enrolled) return false;
+    const progress: string = course.enrollmentStatus ?? 'NOT_STARTED';
+    switch (filter) {
+      case 'IN_PROGRESS':
+        return progress === 'IN_PROGRESS';
+      case 'COMPLETED':
+        return progress === 'COMPLETED';
+      case 'NOT_STARTED':
+        return progress === 'NOT_STARTED';
+      default:
+        return true; // ALL
+    }
+  }
+
+  /** NEW: heading of the empty list (search / filter / tab aware). */
+  emptyTitle(): string {
+    if (this.search()) return 'No courses found.';
+    if (this.activeFilter() !== 'ALL' || this.dashboardFilter()) return 'No courses available for the selected filter.';
+    if (this.isLearner()) return this.effectiveTab() === 'my' ? 'No enrolled courses yet' : 'No new courses available';
+    return 'No courses yet';
+  }
+
+  /** NEW: sub text of the empty list. */
+  emptyMessage(): string {
+    if (this.search()) return 'Try a different search.';
+    if (this.activeFilter() !== 'ALL' || this.dashboardFilter()) return 'Try selecting a different filter.';
+    if (this.isLearner()) {
+      return this.effectiveTab() === 'my'
+        ? 'Open Explore Courses to find a course and enroll in it.'
+        : 'You are enrolled in every available course, or no new courses have been published yet.';
+    }
+    return 'Create your first course to get started.';
+  }
+
   @HostListener('document:click')
   closeFilterDropdown(): void {
     this.openDropdown.set(null);
     this.openCardMenuId.set(null); // NEW: click anywhere else closes the card menu
   }
- 
+
   // ---------- unsaved-changes guard (SRS Edge Cases #2, #3, #7) ----------
   @HostListener('window:beforeunload', ['$event'])
   onBeforeUnload(event: BeforeUnloadEvent): void {
@@ -256,9 +395,9 @@ export class CourseManagement {
       event.returnValue = '';
     }
   }
- 
- 
- 
+
+
+
   // ---------- organize (sections) ----------
   /** NEW: edit (pencil) icon on a course card opens the Organize screen. */
   openOrganize(course: Course): void {
@@ -270,7 +409,7 @@ export class CourseManagement {
       queryParamsHandling: 'merge',
     });
   }
- 
+
   /** NEW: Back button inside the Organize screen (also used when the header "Course List" crumb is clicked). */
   closeOrganize(): void {
     this.organizingCourse.set(null);
@@ -281,7 +420,7 @@ export class CourseManagement {
       queryParamsHandling: 'merge',
     });
   }
- 
+
   /**
    * NEW: "Edit course details" link inside the Organize screen → open the edit-course modal.
    * CHANGED: the Organize screen stays open behind the modal, so closing / saving the modal
@@ -294,7 +433,7 @@ export class CourseManagement {
     if (this.canEdit()) this.openEditModal(course);
     else this.openViewModal(course);
   }
- 
+
   // ---------- create / edit / view ----------
   openCreateModal(): void {
     this.editingCourse.set(null);
@@ -303,7 +442,7 @@ export class CourseManagement {
     this.modalOpen.set(true);
     this.loadLookups();
   }
- 
+
   openEditModal(course: Course): void {
     this.editingCourse.set(course);
     this.viewingCourse.set(null);
@@ -311,7 +450,7 @@ export class CourseManagement {
     this.modalOpen.set(true);
     this.loadLookups();
   }
- 
+
   openViewModal(course: Course): void {
     this.editingCourse.set(null);
     this.viewingCourse.set(course);
@@ -322,7 +461,7 @@ export class CourseManagement {
     // but loading them keeps behavior consistent if the user flips into Edit from here later.
     this.loadLookups();
   }
- 
+
   loadLookups(): void {
     this.lookupLoading.set(true);
     this.lookupError.set(null);
@@ -337,27 +476,27 @@ export class CourseManagement {
       },
     });
   }
- 
+
   selectCategory(id: number): void {
     this.form.controls.categoryId.setValue(id);
     this.form.controls.categoryId.markAsDirty();
   }
- 
+
   selectInstructor(id: number): void {
     this.form.controls.instructorId.setValue(id);
     this.form.controls.instructorId.markAsDirty();
   }
- 
+
   selectLevel(level: CourseLevel): void {
     this.form.controls.level.setValue(level);
     this.form.controls.level.markAsDirty();
   }
- 
+
   onThumbnailSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0] ?? null;
     this.thumbnailError.set(null);
- 
+
     if (!file) {
       this.clearThumbnail();
       return;
@@ -373,14 +512,14 @@ export class CourseManagement {
       input.value = '';
       return;
     }
- 
+
     this.selectedThumbnailFile = file;
     this.form.markAsDirty();
     if (this.thumbnailPreviewUrl) URL.revokeObjectURL(this.thumbnailPreviewUrl);
     this.thumbnailPreviewUrl = URL.createObjectURL(file);
     this.thumbnailPreview.set(this.thumbnailPreviewUrl);
   }
- 
+
   private clearThumbnail(): void {
     this.selectedThumbnailFile = null;
     if (this.thumbnailPreviewUrl) URL.revokeObjectURL(this.thumbnailPreviewUrl);
@@ -394,7 +533,7 @@ export class CourseManagement {
     this.thumbnailError.set(null);
     this.form.markAsDirty();
   }
- 
+
   saveCourse(): void {
     // SRS Edge Case #1: "user clicks Save Course multiple times" → process only the first.
     if (this.submitting()) return;
@@ -402,10 +541,10 @@ export class CourseManagement {
       this.form.markAllAsTouched();
       return;
     }
- 
+
     this.submitting.set(true);
     this.formError.set(null);
- 
+
     const isPaid = !!this.form.value.paid;
     const request: CourseRequest = {
       name: this.form.value.name!.trim(),
@@ -418,12 +557,12 @@ export class CourseManagement {
       paid: isPaid,
       price: isPaid ? Number(this.form.value.price) : 0,
     };
- 
+
     const editing = this.editingCourse();
     const request$ = editing
       ? this.courseManagementService.updateCourse(editing.id, request, this.selectedThumbnailFile)
       : this.courseManagementService.createCourse(request, this.selectedThumbnailFile);
- 
+
     request$.subscribe({
       next: () => {
         this.submitting.set(false);
@@ -446,7 +585,7 @@ export class CourseManagement {
       },
     });
   }
- 
+
   // ---------- close / discard-changes confirmation ----------
   requestClose(): void {
     if (this.form.dirty && !this.viewingCourse()) {
@@ -459,7 +598,7 @@ export class CourseManagement {
     }
     this.closeModal();
   }
- 
+
   private closeModal(): void {
     this.modalOpen.set(false);
     this.editingCourse.set(null);
@@ -468,7 +607,7 @@ export class CourseManagement {
     this.clearThumbnail();
     this.formError.set(null);
   }
- 
+
   private resetForm(): void {
     this.form.reset({
       name: '',
@@ -482,7 +621,7 @@ export class CourseManagement {
     });
     this.form.markAsPristine();
   }
- 
+
   private patchForm(course: Course): void {
     this.form.reset({
       name: course.name,
@@ -502,7 +641,7 @@ export class CourseManagement {
     this.selectedThumbnailFile = null;
     this.form.markAsPristine();
   }
- 
+
   // ---------- delete ----------
   requestDelete(course: Course): void {
     this.deleteTarget.set(course);
@@ -511,12 +650,12 @@ export class CourseManagement {
     this.confirmMessage.set(`"${course.name}" will be permanently removed. This action cannot be undone.`);
     this.confirmOpen.set(true);
   }
- 
+
   answerConfirmation(confirmed: boolean): void {
     const target = this.deleteTarget();
     const leaving = this.unenrollTarget();
     this.confirmOpen.set(false);
- 
+
     if (!confirmed) {
       this.deleteTarget.set(null);
       this.unenrollTarget.set(null);
@@ -529,7 +668,7 @@ export class CourseManagement {
       this.unenrollFromCourse(leaving);
       return;
     }
- 
+
     if (target) {
       this.courseManagementService.deleteCourse(target.id).subscribe({
         next: () => {
@@ -545,16 +684,16 @@ export class CourseManagement {
       });
       return;
     }
- 
+
     // No delete target → this was the "discard unsaved changes" confirmation.
     this.closeModal();
   }
- 
+
   // ---------- display helpers ----------
   cardThumbnail(course: Course): string | null {
     return this.resolveThumbnailUrl(course.thumbnailUrl);
   }
- 
+
   /**
    * NEW: thumbnailUrl comes back from the backend as a relative path like
    * "/uploads/thumbnails/abc.png" — that only resolves correctly if it's fetched
@@ -570,11 +709,11 @@ export class CourseManagement {
     }
     return `${environment.apiBaseUrl}${thumbnailUrl}`;
   }
- 
+
   levelLabel(level: CourseLevel): string {
     return level.charAt(0) + level.slice(1).toLowerCase();
   }
- 
+
   courseStatusLabel(status: CourseStatus): string {
     return status.charAt(0) + status.slice(1).toLowerCase();
   }
@@ -606,7 +745,7 @@ export class CourseManagement {
     if (course.enrolled) return 'bg-[#6f84d9]';
     return 'bg-[#61b7c5]';
   }
- 
+
   /**
    * NEW: background color for the status pill shown on the card (matches the Figma's
    * Draft / Publish / Upcoming badges). We only have three real statuses on the backend
@@ -624,7 +763,7 @@ export class CourseManagement {
     }
     return 'bg-slate-500';
   }
- 
+
   /** "Start course" on an ENROLLED learner's card: opens the course (sections -> content viewer). */
   startCourse(course: Course): void {
     try {
@@ -664,7 +803,7 @@ export class CourseManagement {
       },
     });
   }
- 
+
   /** NEW: "Unenroll" on an enrolled learner's card -> ask first (progress is removed). */
   requestUnenroll(course: Course): void {
     this.deleteTarget.set(null);
@@ -693,16 +832,16 @@ export class CourseManagement {
       },
     });
   }
- 
+
   // ---------- out-of-scope entry points (other features, not part of the Create Course SRS) ----------
   manageRoles(): void {
     this.router.navigate(['/access-permission/role-management']);
   }
- 
+
   openEnrollments(courseId: number): void {
   this.router.navigate(['/admin-dashboard', 'courses', courseId, 'enrollments']);
 }
- 
+
   openQuestionBanks(courseId: number, moduleId: unknown): void {
     this.router.navigate(['/courses', courseId, 'question-banks'], { queryParams: { moduleId } });
   }

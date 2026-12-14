@@ -1,5 +1,6 @@
-import { Component, ElementRef, HostListener, OnInit, AfterViewInit, OnDestroy, ViewChild, computed, inject, signal } from '@angular/core';
+import { Component, ElementRef, HostListener, Injectable, OnInit, AfterViewInit, OnDestroy, ViewChild, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { Router } from '@angular/router';
 import { finalize } from 'rxjs';
 import { AuthService } from '../../services/auth';
 import {
@@ -9,6 +10,15 @@ import {
 } from '../../services/learner-dashboard.service';
 
 type StatusKey = 'completed' | 'inProgress' | 'notStarted';
+type StatKey = 'passedQuizzes' | 'enrolled' | StatusKey;
+
+interface StatCard {
+  key: StatKey;
+  lines: string[];
+  color: string;
+  display: string;
+  title: string | null;
+}
 
 interface TrainingAxis {
   unit: 'Hrs' | 'min';
@@ -33,6 +43,26 @@ interface TrainingChart {
   line: string;
   area: string;
   cols: number;
+}
+
+/**
+ * Keeps the last loaded dashboard while the app is open, so coming back from another
+ * menu shows it immediately. `owner` is the logged-in user object, so another login
+ * never sees the previous user's data.
+ */
+@Injectable({ providedIn: 'root' })
+export class LearnerDashboardCache {
+  private owner: unknown = null;
+  private data: LearnerDashboardData | null = null;
+
+  get(owner: unknown): LearnerDashboardData | null {
+    return owner === this.owner ? this.data : null;
+  }
+
+  set(owner: unknown, data: LearnerDashboardData | null): void {
+    this.owner = owner;
+    this.data = data;
+  }
 }
 
 @Component({
@@ -112,8 +142,11 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
 
   private authService = inject(AuthService);
   private dashboardService = inject(LearnerDashboardService);
+  private cache = inject(LearnerDashboardCache);
+  private router = inject(Router);
 
   @ViewChild('root', { static: true }) private rootRef!: ElementRef<HTMLElement>;
+  @ViewChild('quizSection') private quizSectionRef?: ElementRef<HTMLElement>;
 
   displayName = this.authService.displayName;
 
@@ -123,6 +156,10 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
   error = signal('');
 
   isVisible = signal(false);
+
+  /** Briefly outlines the Quiz Scores card after "Passed Quizzes" is clicked. */
+  quizHighlight = signal(false);
+  private highlightTimer?: ReturnType<typeof setTimeout>;
 
   /** 0 -> 1 intro animation (count-up numbers inside the stat cards and bubbles). */
   progress = signal(0);
@@ -144,6 +181,15 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
   readonly quizTicks = [100, 75, 50, 25, 0];
 
   ngOnInit(): void {
+    // Coming back from another menu: show the last data at once, then refresh it.
+    const cached = this.cache.get(this.authService.user());
+    if (cached) {
+      this.dashboard.set(cached);
+      this.progress.set(1);
+      this.quizPage.set(Math.max(0, Math.ceil(cached.quizScores.length / this.quizPageSize) - 1));
+      this.isVisible.set(true);
+    }
+
     this.loadDashboard();
   }
 
@@ -168,6 +214,7 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
   ngOnDestroy(): void {
     cancelAnimationFrame(this.rafId);
     cancelAnimationFrame(this.fitRaf);
+    clearTimeout(this.highlightTimer);
     this.resizeObserver?.disconnect();
     this.setPageScrollLocked(false);
   }
@@ -272,22 +319,28 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
     this.loading.set(true);
     this.error.set('');
 
+    const owner = this.authService.user();
+    const hadData = this.dashboard() !== null;
+
     // ONE request - the server counts courses, quiz scores and study time of the logged-in learner.
     this.dashboardService.getDashboard()
       .pipe(finalize(() => this.loading.set(false)))
       .subscribe({
         next: (data) => {
+          this.cache.set(owner, data);
           this.dashboard.set(data);
           this.trainingPage.set(0);
           // Open on the newest quizzes (the list is oldest first).
           this.quizPage.set(Math.max(0, Math.ceil(data.quizScores.length / this.quizPageSize) - 1));
-          this.startProgress();
+          if (hadData) this.progress.set(1);
+          else this.startProgress();
           requestAnimationFrame(() => this.fitToViewport());
         },
 
         error: (err) => {
           console.error('Learner dashboard API error:', err);
 
+          this.cache.set(owner, null);
           this.dashboard.set(null);
           this.progress.set(0);
 
@@ -345,7 +398,7 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
     return this.dashboard()?.passPercent ?? 50;
   }
 
-  readonly stats = computed(() => {
+  readonly stats = computed<StatCard[]>(() => {
     const d = this.dashboard();
     const p = this.progress();
 
@@ -354,17 +407,47 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
 
     return [
       {
+        key: 'passedQuizzes',
         lines: ['Passed', 'Quizzes'],
         color: '#a064f5',
         display: fmt(d?.passedQuizzes),
         title: `Quizzes submitted with a score of ${this.passPercent}% or more`,
       },
-      { lines: ['My Enrolled', 'Courses'], color: '#7185ed', display: fmt(d?.enrolledCourses), title: null },
-      { lines: ['Completed', 'Courses'], color: '#65c98b', display: fmt(d?.completedCourses), title: null },
-      { lines: ['In Progress', 'Courses'], color: '#ffc44f', display: fmt(d?.inProgressCourses), title: null },
-      { lines: ['Not Started', 'Courses'], color: '#ff6868', display: fmt(d?.notStartedCourses), title: null },
+      { key: 'enrolled', lines: ['My Enrolled', 'Courses'], color: '#7185ed', display: fmt(d?.enrolledCourses), title: null },
+      { key: 'completed', lines: ['Completed', 'Courses'], color: '#65c98b', display: fmt(d?.completedCourses), title: null },
+      { key: 'inProgress', lines: ['In Progress', 'Courses'], color: '#ffc44f', display: fmt(d?.inProgressCourses), title: null },
+      { key: 'notStarted', lines: ['Not Started', 'Courses'], color: '#ff6868', display: fmt(d?.notStartedCourses), title: null },
     ];
   });
+
+  /** Keeps the same card elements while the numbers count up. */
+  trackStat(_: number, stat: StatCard): StatKey {
+    return stat.key;
+  }
+
+  /** Summary card click: go to the section with the details. */
+  openStat(key: StatKey): void {
+    if (key === 'passedQuizzes') {
+      this.showPassedQuizzes();
+      return;
+    }
+
+         void this.router.navigate(['/admin-dashboard', 'courses'], {
+      queryParams: { status: key },
+    });
+  }
+
+  private showPassedQuizzes(): void {
+    // Jump to the page that has the newest passed quiz.
+    const newestPassed = (this.dashboard()?.quizScores ?? []).map(quiz => quiz.passed).lastIndexOf(true);
+    if (newestPassed >= 0) this.quizPage.set(Math.floor(newestPassed / this.quizPageSize));
+
+    this.quizSectionRef?.nativeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    clearTimeout(this.highlightTimer);
+    this.quizHighlight.set(true);
+    this.highlightTimer = setTimeout(() => this.quizHighlight.set(false), 2000);
+  }
 
   // ---------------------------------------------------------------- course status (bubbles)
 

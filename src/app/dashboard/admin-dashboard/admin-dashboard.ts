@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, computed, inject, signal, viewChild } from '@angular/core';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
-import { ActivatedRouteSnapshot, NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { ActivatedRoute, ActivatedRouteSnapshot, NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { EMPTY, interval, timer } from 'rxjs';
 import { catchError, filter, map, startWith, switchMap } from 'rxjs/operators';
 
@@ -26,6 +26,29 @@ interface Breadcrumb {
   action?: () => void;
 }
 
+/** One row of the notifications panel. */
+interface HeaderNotification {
+  id: number;
+  title: string;
+  time: string;
+  read: boolean;
+}
+
+/** One row of the messages panel. */
+interface HeaderConversation {
+  id: number;
+  name: string;
+  lastMessage: string;
+  time: string;
+}
+
+/** One entry of the header search. */
+interface SearchResult {
+  label: string;
+  link: AdminMenuItem['route'];
+  keywords: string;
+}
+
 @Component({
   selector: 'app-admin-dashboard',
   imports: [RouterLink, RouterLinkActive, RouterOutlet],
@@ -36,6 +59,7 @@ interface Breadcrumb {
 export class AdminDashboard {
   private readonly auth = inject(AuthService);
   private readonly router = inject(Router);
+  private readonly activatedRoute = inject(ActivatedRoute);
   private readonly packagesApi = inject(PackageService);
   private readonly rolePageState = inject(RolePageState);
 
@@ -388,11 +412,30 @@ if (/^\/admin-dashboard\/my-certificate\/?$/.test(path)) {
 
   @HostListener('document:click', ['$event'])
   closeAccountMenu(event: MouseEvent): void {
-    if (!this.accountMenuOpen()) return;
-    const menu = this.accountMenu()?.nativeElement;
-    // Click inside the account wrapper (toggle button / menu items) is handled by its own handlers.
-    if (menu && event.composedPath().includes(menu)) return;
+    const path = event.composedPath();
+    const clickedOutside = (ref: ElementRef<HTMLElement> | undefined): boolean =>
+      !!ref && !path.includes(ref.nativeElement);
+
+    // Clicks inside a wrapper (toggle button / panel items) are handled by their own handlers.
+    if (this.accountMenuOpen() && clickedOutside(this.accountMenu())) {
+      this.accountMenuOpen.set(false);
+    }
+    if (this.openPanel() === 'notifications' && clickedOutside(this.notificationMenu())) {
+      this.openPanel.set(null);
+    }
+    if (this.openPanel() === 'messages' && clickedOutside(this.messageMenu())) {
+      this.openPanel.set(null);
+    }
+    if (this.searchOpen() && clickedOutside(this.searchBox())) {
+      this.searchOpen.set(false);
+    }
+  }
+
+  @HostListener('document:keydown.escape')
+  closeHeaderPopups(): void {
     this.accountMenuOpen.set(false);
+    this.openPanel.set(null);
+    this.searchOpen.set(false);
   }
 
   logout(): void {
@@ -400,29 +443,99 @@ if (/^\/admin-dashboard\/my-certificate\/?$/.test(path)) {
     void this.router.navigate(['/auth']);
   }
 
-  // ---------- header: notification badge ----------
-  // TODO: replace with a real unread count once a notifications endpoint exists.
-  readonly unreadNotifications = signal(0);
+  // ---------- header: notifications panel ----------
+  private readonly notificationMenu = viewChild<ElementRef<HTMLElement>>('notificationMenu');
+  private readonly messageMenu = viewChild<ElementRef<HTMLElement>>('messageMenu');
 
-  // ---------- header: action stubs ----------
-  // Kept as real methods (not dead hrefs) so the template never needs to
-  // change when these are wired up to their actual features.
+  /** Which header popup is open (only one at a time). */
+  readonly openPanel = signal<'notifications' | 'messages' | null>(null);
+
+  // TODO: fill from the API once a notifications endpoint exists (newest first).
+  readonly notifications = signal<HeaderNotification[]>([]);
+  readonly showAllNotifications = signal(false);
+  readonly visibleNotifications = computed(() =>
+    this.showAllNotifications() ? this.notifications() : this.notifications().slice(0, 5),
+  );
+  readonly unreadNotifications = computed(() => this.notifications().filter((n) => !n.read).length);
+
   openNotifications(): void {
-    // TODO: open the notifications panel once the backend endpoint is available.
+    this.showAllNotifications.set(false);
+    this.openPanel.update((panel) => (panel === 'notifications' ? null : 'notifications'));
   }
 
+  // ---------- header: messages panel ----------
+  // TODO: fill from the API once the chat backend exists.
+  readonly conversations = signal<HeaderConversation[]>([]);
+  readonly chatNotice = signal('');
+
   openMessages(): void {
-    // TODO: open the messages panel once that feature ships.
+    this.chatNotice.set('');
+    this.openPanel.update((panel) => (panel === 'messages' ? null : 'messages'));
+  }
+
+  startNewChat(): void {
+    // TODO: open the chat screen once that feature ships.
+    this.chatNotice.set('Chat is not available yet.');
   }
 
   openSettings(): void {
     // TODO: navigate to account/organization settings once that route exists.
   }
 
+  // ---------- header: search ----------
+  private readonly searchBox = viewChild<ElementRef<HTMLElement>>('searchBox');
+  readonly searchTerm = signal('');
+  readonly searchOpen = signal(false);
+
+  /** Pages this user can open: their sidebar menus plus the profile menu pages. */
+  private readonly searchItems = computed<SearchResult[]>(() => {
+    const menus: SearchResult[] = this.menuItems().map((item) => ({
+      label: item.label,
+      link: item.route,
+      keywords: `${item.label} ${item.title} ${item.activeRoutes?.join(' ') ?? ''}`,
+    }));
+
+    const page = (label: string, path: string): SearchResult => ({
+      label,
+      link: `/admin-dashboard/${path}`,
+      keywords: label,
+    });
+
+    const account = [
+      page('Edit Profile', 'edit-profile'),
+      page('Settings', 'settings'),
+      page('Change Password', 'change-password'),
+    ];
+    if (this.isLearner()) {
+      account.push(page('My Certificate', 'my-certificate'), page('Purchase History', 'purchase-history'));
+    }
+
+    return [...menus, ...account];
+  });
+
+  readonly searchResults = computed(() => {
+    const term = this.searchTerm().trim().toLowerCase();
+    if (!term) return [];
+    return this.searchItems().filter((item) => item.keywords.toLowerCase().includes(term));
+  });
+
+  onSearchInput(term: string): void {
+    this.searchTerm.set(term);
+    this.searchOpen.set(!!term.trim());
+  }
+
+  /** Enter key: open the first matching result. */
   onGlobalSearch(term: string): void {
-    // TODO: wire to a global search endpoint once one exists. Intentionally
-    // NOT coupled to CourseManagement's/RoleManagement's own local search
-    // state - those are page-level concerns owned by their own components.
-    void term;
+    this.onSearchInput(term);
+    const first = this.searchResults()[0];
+    if (!first) return;
+    const commands = Array.isArray(first.link) ? first.link : [first.link];
+    void this.router.navigate(commands, { relativeTo: this.activatedRoute });
+    this.clearSearch();
+  }
+
+  clearSearch(): void {
+    this.searchTerm.set('');
+    this.searchOpen.set(false);
   }
 }

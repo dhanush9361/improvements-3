@@ -20,10 +20,16 @@
     <!-- ============================ Stat cards ============================ -->
     <div class="mb-5 grid shrink-0 grid-cols-1 gap-[19px] sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
       <div
-        *ngFor="let stat of stats(); let i = index"
-        class="stat-card group relative flex h-[79px] cursor-default items-center justify-between overflow-hidden rounded-2xl bg-white px-5 shadow-sm transition-all duration-300 hover:-translate-y-1 hover:shadow-lg"
+        *ngFor="let stat of stats(); let i = index; trackBy: trackStat"
+        class="stat-card group relative flex h-[79px] cursor-pointer items-center justify-between overflow-hidden rounded-2xl bg-white px-5 shadow-sm outline-none transition-all duration-300 hover:-translate-y-1 hover:shadow-lg focus-visible:ring-2 focus-visible:ring-[#62bdca]"
+        role="button"
+        tabindex="0"
         [style.animation-delay.ms]="i * 90"
         [attr.title]="stat.title"
+        [attr.aria-label]="stat.lines.join(' ') + ': ' + stat.display + '. View details'"
+        (click)="openStat(stat.key)"
+        (keydown.enter)="openStat(stat.key)"
+        (keydown.space)="$event.preventDefault(); openStat(stat.key)"
       >
         <span
           class="absolute left-0 top-1/2 h-[34px] w-[3px] -translate-y-1/2 rounded-r-full transition-all duration-300 group-hover:h-[50px] stat-bar" [style.animation-delay.ms]="i * 90 + 250"
@@ -35,7 +41,7 @@
 
         <span
           class="text-[30px] font-light tabular-nums leading-none text-[#555]"
-          [class.animate-pulse]="loading()">
+          [class.animate-pulse]="loading() && !dashboard()">
           {{ stat.display }}
         </span>
       </div>
@@ -200,7 +206,11 @@
 
         <!-- Quiz scores -->
         <div
+          #quizSection
           class="card-in flex min-h-[300px] min-w-0 flex-col rounded-2xl bg-white px-[22px] pb-[18px] pt-4 shadow-sm transition-shadow duration-500 hover:shadow-md xl:min-h-0"
+          [class.ring-2]="quizHighlight()"
+          [class.ring-inset]="quizHighlight()"
+          [class.ring-[#a064f5]]="quizHighlight()"
           style="animation-delay: 550ms">
 
           <div class="mb-2 flex shrink-0 items-center justify-end">

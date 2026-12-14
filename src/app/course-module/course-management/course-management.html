@@ -24,6 +24,24 @@
         }
       </label>
 
+      <!-- Learner only: My Courses (already enrolled) / Explore Courses (new courses to enroll in) -->
+      @if (isLearner() && !dashboardFilter()) {
+        <div class="flex h-10 items-center gap-1 rounded-full bg-white p-1 text-xs shadow-sm" role="tablist" aria-label="Course list">
+          @for (tab of learnerTabs; track tab.key) {
+            <button
+              type="button"
+              role="tab"
+              class="h-8 cursor-pointer rounded-full px-5 font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-[#62b9c8]/40"
+              [ngClass]="learnerTab() === tab.key ? 'bg-[#61b7c5] text-white' : 'text-[#555] hover:bg-neutral-100'"
+              [attr.aria-selected]="learnerTab() === tab.key"
+              [attr.title]="tab.hint"
+              (click)="setLearnerTab(tab.key)"
+            >{{ tab.label }}</button>
+          }
+        </div>
+      }
+
+      @if (showFilter()) {
       <div class="relative z-30 h-10 w-40" (click)="$event.stopPropagation()">
 
         <!-- Dropdown card (always in DOM so the close animation can play) -->
@@ -37,16 +55,16 @@
         >
           <div class="dd-panel">
             <div class="dd-spacer" aria-hidden="true"></div>
-            @for (option of courseFilterOptions; track option; let i = $index) {
+            @for (option of filterOptions(); track option; let i = $index) {
               <button
                 type="button"
                 role="menuitem"
                 class="dd-item"
                 [style.--i]="i"
-                [style.--r]="courseFilterOptions.length - 1 - i"
-                [class.font-semibold]="courseFilter() === option"
+                [style.--r]="filterOptions().length - 1 - i"
+                [class.font-semibold]="activeFilter() === option"
                 (click)="selectCourseFilter(option)"
-              >{{ option.charAt(0) + option.slice(1).toLowerCase() }}</button>
+              >{{ filterLabel(option) }}</button>
             }
           </div>
         </div>
@@ -63,12 +81,28 @@
           [attr.aria-expanded]="openDropdown() === 'filter'"
           (click)="toggleDropdown('filter'); ddUsed.set(true)"
         >
-          <span>{{ courseFilter() === 'ALL' ? 'Filter' : courseFilter().charAt(0) + courseFilter().slice(1).toLowerCase() }}</span>
+          <span>{{ activeFilter() === 'ALL' ? 'Filter' : filterLabel(activeFilter()) }}</span>
           <svg viewBox="0 0 24 24" class="h-4 w-4 fill-none stroke-[#555]" stroke-width="2.2" aria-hidden="true">
             <path d="M4 6h16M7 12h10M10 18h4" stroke-linecap="round"></path>
           </svg>
         </button>
       </div>
+      }
+
+      <!-- Filter coming from a dashboard summary card -->
+      @if (dashboardFilterLabel(); as label) {
+        <button
+          type="button"
+          class="flex h-10 cursor-pointer items-center gap-2 rounded-full bg-white px-5 text-xs font-medium text-[#4694A4] outline-none transition hover:shadow-md focus-visible:ring-2 focus-visible:ring-[#62b9c8]/40"
+          [attr.aria-label]="'Remove filter: ' + label"
+          (click)="clearDashboardFilter()"
+        >
+          {{ label }}
+          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      }
 
       @if (canCreate()) {
         <button #createButton type="button" class="ml-auto h-10 cursor-pointer rounded-full border-0 border-transparent bg-white px-7 text-xs text-[#333] transition-all duration-300 ease-out enabled:hover:border-[#7fb9c7] enabled:hover:bg-[#4694A4] enabled:hover:text-[#f4fbfc] enabled:hover:shadow-[0_8px_18px_-2px_rgba(70,160,180,0.65),0_3px_8px_rgba(120,200,215,0.3)] enabled:focus-visible:border-[#7fb9c7] enabled:focus-visible:bg-[#4694A4] enabled:focus-visible:text-[#f4fbfc] enabled:focus-visible:shadow-[0_8px_18px_-2px_rgba(70,160,180,0.65),0_3px_8px_rgba(120,200,215,0.3)] focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50" (click)="openCreateModal()">
@@ -120,8 +154,8 @@
         <p class="p-12 text-center">Loading courses…</p>
       } @else if (!filteredCourses().length) {
         <div class="grid min-h-80 place-content-center p-12 text-center">
-          <h1 class="text-2xl font-semibold">{{ search() ? 'No courses found.' : courseFilter() !== 'ALL' ? 'No courses available for the selected filter.' : isLearner() ? 'No courses available' : 'No courses yet' }}</h1>
-          <p class="mt-2 text-sm text-neutral-500">{{ search() ? 'Try a different search.' : courseFilter() !== 'ALL' ? 'Try selecting a different filter.' : isLearner() ? 'No published courses are available in your organization yet.' : 'Create your first course to get started.' }}</p>
+          <h1 class="text-2xl font-semibold">{{ emptyTitle() }}</h1>
+          <p class="mt-2 text-sm text-neutral-500">{{ emptyMessage() }}</p>
         </div>
       } @else {
         <div class="grid grid-cols-1 gap-7 md:grid-cols-2 xl:grid-cols-3">
@@ -231,7 +265,7 @@
                     (click)="requestDelete(course)"
                     [attr.aria-label]="'Delete ' + course.name"
                   >
-                    
+
                     <span class="relative z-10 grid place-items-center transition-transform duration-500 ease-linear group-hover/btn:rotate-[360deg]">
                       <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                         <path stroke-linecap="round" d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5m4-5v5" />

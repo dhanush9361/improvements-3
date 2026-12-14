@@ -1,5 +1,5 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injectable, computed, inject, signal } from '@angular/core';
 import { toObservable, toSignal } from '@angular/core/rxjs-interop';
 import { Observable, catchError, concat, map, of, switchMap, timer } from 'rxjs';
 
@@ -259,6 +259,30 @@ const ROLE_COLORS: Record<RoleKey, { fill: string; text: string }> = {
   learners: { fill: '#7b8fe6', text: '#ffffff' },
 };
 
+/**
+ * Keeps the last loaded dashboard data while the app is open, so coming back from another
+ * menu shows it immediately (fresh data is still fetched in the background).
+ * `owner` is the logged-in user object: another login never sees the previous user's data.
+ */
+@Injectable({ providedIn: 'root' })
+export class AdminDashboardCache {
+  private owner: unknown = null;
+  private readonly entries = new Map<string, AdminDashboardData>();
+
+  get(owner: unknown, range: DashboardRange): AdminDashboardData | null {
+    if (owner !== this.owner) return null;
+    return this.entries.get(`${range.from}|${range.to}`) ?? null;
+  }
+
+  set(owner: unknown, range: DashboardRange, data: AdminDashboardData): void {
+    if (owner !== this.owner) {
+      this.entries.clear();
+      this.owner = owner;
+    }
+    this.entries.set(`${range.from}|${range.to}`, data);
+  }
+}
+
 @Component({
   selector: 'app-admin-dashboard-home',
   templateUrl: './admin-dashboard-home.html',
@@ -273,6 +297,7 @@ const ROLE_COLORS: Record<RoleKey, { fill: string; text: string }> = {
 export class AdminDashboardHome {
   private readonly auth = inject(AuthService);
   private readonly api = inject(AdminDashboardService);
+  private readonly cache = inject(AdminDashboardCache);
 
   // ---------- greeting ----------
   readonly userName = computed(() => this.auth.user()?.firstName?.trim() || this.auth.displayName());
@@ -364,7 +389,7 @@ export class AdminDashboardHome {
       switchMap((request) => {
         if (!request.online) return of<DashboardState>({ status: 'offline' });
         return concat(
-          of<DashboardState>({ status: 'loading' }),
+          of<DashboardState>(this.cachedState(request.range)),
           timer(0, REFRESH_MS).pipe(
             switchMap(() =>
               this.loadState(request.range).pipe(
@@ -375,7 +400,7 @@ export class AdminDashboardHome {
         );
       }),
     ),
-    { initialValue: { status: 'loading' } as DashboardState },
+    { initialValue: this.cachedState({ from: this.fromDate(), to: this.toDate() }) },
   );
 
   private readonly data = computed(() => {
@@ -835,11 +860,21 @@ export class AdminDashboardHome {
     return PLOT_BOTTOM - (Math.min(value, scale.top) / scale.top) * (PLOT_BOTTOM - PLOT_TOP);
   }
 
+  /** The last data loaded for these dates, else "loading". */
+  private cachedState(range: DashboardRange): DashboardState {
+    const data = this.cache.get(this.auth.user(), range);
+    return data ? { status: 'loaded', data } : { status: 'loading' };
+  }
+
   /** Loads the dashboard for exactly the selected dates (the backend buckets them itself). */
   private loadState(range: DashboardRange): Observable<DashboardState> {
-    return this.api
-      .getAdminDashboard(range)
-      .pipe(map((data): DashboardState => ({ status: 'loaded', data })));
+    const owner = this.auth.user();
+    return this.api.getAdminDashboard(range).pipe(
+      map((data): DashboardState => {
+        this.cache.set(owner, range, data);
+        return { status: 'loaded', data };
+      }),
+    );
   }
 
   private toErrorState(error: unknown): DashboardState {
